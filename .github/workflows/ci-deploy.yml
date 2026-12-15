@@ -1,0 +1,139 @@
+name: Test, Build & Deploy PSN Exporter
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - "**.md"
+      - "dashboards/**"
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  secret-scan-and-tests:
+    name: Secret Scan, Lint & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Run Gitleaks secret scan
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          args: --config .gitleaks.toml --verbose --redact
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: "pip"
+          cache-dependency-path: requirements-dev.txt
+
+      - name: Install dependencies
+        run: |
+          pip install -r requirements-dev.txt
+          pip install --no-deps .
+
+      - name: Run Ruff lint
+        run: ruff check src tests
+
+      - name: Run pytest
+        run: pytest -v
+
+      - name: CLI smoke check
+        run: psn-exporter --check
+
+  build-and-push:
+    name: Build & Push Immutable Image (GHCR)
+    needs: secret-scan-and-tests
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    outputs:
+      image_ref: ghcr.io/sai7teja/psn-exporter:${{ github.sha }}@${{ steps.build.outputs.digest }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push immutable SHA image
+        id: build
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: true
+          tags: ghcr.io/sai7teja/psn-exporter:${{ github.sha }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  deploy-vm1:
+    name: Deploy Cached Image Tag to VM-1
+    needs: build-and-push
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    environment: production
+    runs-on: ubuntu-latest
+    steps:
+      - name: Update pinned image on VM-1 via restricted SSH key
+        env:
+          VM1_HOST: ${{ secrets.VM1_HOST }}
+          VM1_USER: ${{ secrets.VM1_USER }}
+          VM1_DEPLOY_SSH_KEY: ${{ secrets.VM1_DEPLOY_SSH_KEY }}
+          IMAGE_REF: ${{ needs.build-and-push.outputs.image_ref }}
+        run: |
+          set -euo pipefail
+          if [ -z "${VM1_HOST:-}" ] || [ -z "${VM1_USER:-}" ] || [ -z "${VM1_DEPLOY_SSH_KEY:-}" ]; then
+            echo "VM1 deploy secrets not configured; skipping remote pull."
+            exit 0
+          fi
+          install -d -m 700 ~/.ssh
+          printf '%s\n' "${VM1_DEPLOY_SSH_KEY}" > ~/.ssh/vm1_deploy_key
+          chmod 600 ~/.ssh/vm1_deploy_key
+          ssh -i ~/.ssh/vm1_deploy_key -o StrictHostKeyChecking=accept-new "${VM1_USER}@${VM1_HOST}" "${IMAGE_REF}"
+
+      - name: Send ntfy deployment notification
+        if: always()
+        env:
+          NTFY_URL: ${{ secrets.NTFY_URL }}
+          NTFY_TOKEN: ${{ secrets.NTFY_TOKEN }}
+        run: |
+          set -euo pipefail
+          if [ -z "${NTFY_URL:-}" ] || [ -z "${NTFY_TOKEN:-}" ]; then
+            echo "ntfy secrets not configured; skipping notification."
+            exit 0
+          fi
+          SHORT_SHA="${GITHUB_SHA::7}"
+          if [ "${{ job.status }}" = "success" ]; then
+            curl -fsS -X POST "${NTFY_URL}/deployments" \
+              -H "Authorization: Bearer ${NTFY_TOKEN}" \
+              -H "Title: PSN Exporter Deployed (${SHORT_SHA})" \
+              -H "Priority: 3" \
+              -H "Tags: video_game,white_check_mark" \
+              -d "psn-exporter (${SHORT_SHA}) passed tests and updated on VM-1. Run: ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          else
+            curl -fsS -X POST "${NTFY_URL}/deployments" \
+              -H "Authorization: Bearer ${NTFY_TOKEN}" \
+              -H "Title: PSN Exporter Deploy Failed (${SHORT_SHA})" \
+              -H "Priority: 4" \
+              -H "Tags: rotating_light,x" \
+              -d "psn-exporter (${SHORT_SHA}) failed in CI/CD (${{ job.status }}). Check ${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}"
+          fi

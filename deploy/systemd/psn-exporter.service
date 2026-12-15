@@ -1,0 +1,28 @@
+[Unit]
+Description=PSN Metrics & BigQuery Exporter (Daily One-Shot)
+Documentation=https://github.com/sai7teja/PSN
+After=docker.service network-online.target
+Requires=docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/ubuntu/psn
+EnvironmentFile=/home/ubuntu/psn/deploy.env
+ExecStart=/usr/bin/docker run --rm --name psn-exporter \
+  --pull=missing \
+  --memory=192m \
+  --cpus=0.5 \
+  --read-only \
+  --tmpfs /tmp:rw,noexec,nosuid,size=16m \
+  --cap-drop=ALL \
+  --security-opt=no-new-privileges:true \
+  --env-file /home/ubuntu/psn/psn.env \
+  -v /home/ubuntu/grafana-key.json:/app/secrets/gcp-sa-key.json:ro \
+  ${PSN_EXPORTER_IMAGE}
+CPUAccounting=yes
+MemoryAccounting=yes
+TimeoutStartSec=180
+
+[Install]
+WantedBy=multi-user.target

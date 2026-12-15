@@ -1,86 +1,178 @@
-# PSN Exporter → Grafana Cloud (GitOps Architecture)
+# PlayStation Network (PSN) Analytics Exporter
 
-This repository contains a fully automated, GitOps-driven deployment for a PlayStation Network (PSN) data exporter. It runs on a lightweight Kubernetes (K3s) cluster managed by FluxCD, and pushes metrics directly to Grafana Cloud.
+A modular, test-gated, production-hardened PlayStation Network analytics pipeline designed for **zero idle memory/CPU overhead** (`systemd` one-shot container), **zero wasted daily bandwidth** (immutable digest-pinned local image caching), and **dual-write persistence** to **Grafana Cloud Prometheus** and **Google BigQuery**.
 
-> 📖 **Deep Dive:** For a highly detailed, step-by-step technical breakdown of the multi-cloud security, CSI drivers, and memory optimizations, please read the [**Detailed Architecture Guide (`ARCHITECTURE.md`)**](ARCHITECTURE.md).
-
-## 🌟 The Challenge: 1GB RAM
-
-This architecture was specifically designed to run on the **Oracle Cloud Always Free `VM.Standard.E2.1.Micro` instance**, which provides only **1 OCPU and 1GB of RAM**. 
-
-Running standard Kubernetes and GitOps controllers on 1GB of RAM usually results in Out-Of-Memory (OOM) crashes. To solve this, this repository implements three critical optimizations:
-1. **15GB Swap File**: Repurposes free hard drive space into virtual RAM to prevent OOM errors.
-2. **Stripped-down K3s**: Disables heavy built-in components (Traefik, ServiceLB, Metrics Server).
-3. **Direct Grafana Push**: Eliminates the need for an in-cluster Prometheus database by pushing metrics directly to Grafana Cloud.
+> **Deep Dives:**
+> - [**Architecture, Security & Data Schemas (`ARCHITECTURE.md`)**](ARCHITECTURE.md)
+> - [**Engineering Journey & Postmortems (`JOURNEY.md`)**](JOURNEY.md)
 
 ---
 
-## 🔐 Multi-Cloud Enterprise Security (CSI Driver)
+## Core Design Principles
 
-Rather than storing API tokens directly in Kubernetes, this architecture uses the **Kubernetes Secrets Store CSI Driver** to dynamically pull secrets from two completely separate cloud providers at runtime:
-1. **Google Cloud Secret Manager**: Hosts the PSN NPSSO Token. Authenticated via a dedicated GCP Service Account.
-2. **Native Kubernetes Secrets**: Hosts the Grafana API Key. We fallback to native secrets for the secondary token to save K3s API CPU cycles.
+1. **Zero Idle Footprint (`0 MiB` RAM between runs):** Runs once per day at `06:00 IST` (`systemd.timer` + `Type=oneshot`) using a locked-down rootless container (`--memory=192m --cpus=0.5 --read-only --cap-drop=ALL`), exiting cleanly after ~10 seconds.
+2. **Zero Daily Pull Bandwidth (`--pull=missing`):** CI pushes immutable `:<git-sha>` tags to GHCR and pins `<sha>@sha256:<digest>` on the host. Daily scheduled runs execute purely from local Docker cache (`0` registry calls, `0` bytes downloaded).
+3. **Rate-Limit-Safe Sony Collection (`~8` API calls):** Uses `PSNAWP` summary endpoints (`trophy_summary`, `get_profile_legacy`, `get_account_devices`, `friend_requests`, `friends_list`, `get_presences`, `trophy_titles`, `title_stats`) with deliberate pacing — avoiding `N+1` per-trophy API loops and staying under `3%` of Sony's quota.
+4. **Dual-Write Analytics (`13-month` real-time + `unlimited` lifetime SQL):**
+   - **Grafana Cloud Prometheus (`remote_write`):** Pushes real-time gaming, library, playtime, and exporter health series (`psn_*`) powering live dashboards and token-expiry alerts. *(Optional mirror to self-hosted VictoriaMetrics via `VICTORIA_URL`.)*
+   - **Google BigQuery (`DAY`-partitioned `MERGE`):** Upserts daily snapshots into `psn_account_daily` and `psn_game_daily` so multi-year playtime deltas, monthly platinum velocity, and SQL analytics survive well beyond Grafana Cloud's 13-month retention window.
+5. **Public-Repo Secret Safety:** Runtime tokens (`0600` host file), GCP credentials (`:ro` UID `1001` bind mount), and deploy keys never enter Git. Every PR/push passes **`gitleaks`**, **`ruff`**, **`pytest`**, and container self-checks **before** any Docker image is built.
 
 ---
 
-## 🏗️ Architecture
+## End-to-End Architecture
 
 ```mermaid
-graph TB
-    subgraph "GitHub"
-        GH["GitHub Repository"]
-        CI["GitHub Actions (Build & Push)"]
-        GHCR["ghcr.io (Container Registry)"]
-        
-        GH --> CI --> GHCR
+flowchart TB
+    Dev["Developer Push / PR -> GitHub (main)"]
+
+    subgraph CI["GitHub Actions (.github/workflows/ci-deploy.yml)"]
+        Gate["1. Gate Job: Gitleaks Scan + Ruff + Pytest + CLI --check"]
+        Build["2. Build Job (needs gate): Multi-stage Docker Build -> Push GHCR (:sha)"]
+        Deploy["3. Deploy Job (production env): Restricted SSH -> Pull New Digest -> ntfy Alert"]
+        Gate --> Build --> Deploy
     end
 
-    subgraph "Oracle Cloud VM (1 OCPU, 1 GB RAM + 15GB Swap)"
-        subgraph "K3s Cluster (Lightweight)"
-            FLUX["FluxCD (Lightweight GitOps)"]
-            EXP["PSN Exporter Pod"]
-            CSI["Secrets Store CSI Driver"]
-        end
-    end
-    
-    subgraph "Google Cloud Platform"
-        GCP["GCP Secret Manager (PSN Token)"]
-    end
-    
-    subgraph "Grafana Cloud"
-        GCLOUD["Grafana Cloud Central"]
+    subgraph Host["Linux Production Host (VM-1 — 1 vCPU / ~1 GB RAM)"]
+        Timer["systemd psn-exporter.timer (06:00 Asia/Kolkata)"]
+        Service["psn-exporter.service (--pull=missing --read-only --memory=192m)"]
+        Env["/home/ubuntu/psn/psn.env (0600) + gcp-sa-key.json (0600, :ro)"]
+        Cache["Local Docker Cache (Pinned :sha@sha256:digest)"]
+        Timer --> Service
+        Env --> Service
+        Cache --> Service
     end
 
-    FLUX -->|"polls"| GH
-    GHCR -->|"pull image"| EXP
-    CSI -->|"pulls"| GCP
-    CSI -->|"injects"| EXP
-    EXP -->|"remote_write"| GCLOUD
+    subgraph External["APIs, Warehouses & Alerting"]
+        Sony["Sony PSN API (PSNAWP, ~8 API calls / ~10s)"]
+        Prom["Grafana Cloud Prometheus (+ Optional VictoriaMetrics)"]
+        BQ["Google BigQuery (psn_account_daily & psn_game_daily)"]
+        Ntfy["ntfy Push Alerts (Failure / 60-Day NPSSO Token Expiry)"]
+    end
+
+    Dev --> Gate
+    Deploy -->|"SSH restrict,command=deploy.sh"| Host
+    Service <-->|"Read snapshot"| Sony
+    Service -->|"remote_write"| Prom
+    Service -->|"Staging load + atomic MERGE"| BQ
+    Service -.->|"On error or token expiry"| Ntfy
 ```
 
 ---
 
-## 🚀 Getting Started
+## Repository Structure
 
-### 1. Provision Infrastructure
-We use Terraform to automatically build the Oracle Cloud Virtual Machine with the correct networking and firewall rules.
-```bash
-cd terraform-oci
-terraform init
-terraform apply -var="compartment_ocid=<YOUR_OCID>" -var="ssh_public_key_path=~/.ssh/id_ed25519.pub"
+```text
+PSN/
+├── .github/workflows/
+│   └── ci-deploy.yml                 # Secret scan -> Ruff -> Pytest -> GHCR build -> restricted deploy
+├── .gitleaks.toml                    # Custom token rules for public-repo scanning
+├── .gitignore                        # Blocks *.env, *key*.json, *.pem, tfstate, caches
+├── Dockerfile                        # python:3.12-slim, UID/GID 1001 non-root, ENTRYPOINT psn-exporter
+├── pyproject.toml                    # Packaging, ruff lint rules, pytest paths
+├── requirements.txt                  # Runtime deps (psnawp_api, prometheus-remote-writer, bigquery)
+├── requirements-dev.txt              # Runtime + pytest + ruff
+├── dashboards/
+│   ├── grafana-dashboard-v1.json     # Legacy v1 dashboard
+│   ├── grafana-dashboard-v2.json     # Core PSN Gaming Analytics dashboard (${DS_PROMETHEUS})
+│   └── unified-dashboard.json        # Extended PSN + Friends/Social Grafana dashboard
+├── deploy/
+│   ├── deploy.env.example            # Template for auto-managed pinned image ref
+│   ├── psn.env.example               # Placeholder-only runtime env template (NEVER commit psn.env)
+│   ├── deploy.sh                     # Strict image-ref validator & atomic updater for restricted SSH
+│   └── systemd/
+│       ├── psn-exporter.service      # Hardened oneshot Docker unit (--pull=missing)
+│       └── psn-exporter.timer        # Daily 06:00 IST schedule
+├── src/psn_exporter/
+│   ├── config.py                     # Env settings validation & secret redaction helper
+│   ├── models.py                     # Typed AccountSnapshot / GameTrophyRecord / GamePlaytimeRecord
+│   ├── psn_client.py                 # Rate-limit-safe PSNAWP collector
+│   ├── notify.py                     # Sanitized ntfy failure & NPSSO expiry alerting
+│   ├── main.py                       # CLI (--check, --dry-run, oneshot sync)
+│   └── sinks/
+│       ├── prometheus.py             # Remote Write serializer & publisher
+│       └── bigquery.py               # Staging JSON load + DAY-partitioned SQL MERGE
+├── tests/                            # Offline mocked unit tests (no live credentials required)
+├── ARCHITECTURE.md                   # Security controls, BigQuery schemas, SQL queries & ops guide
+├── JOURNEY.md                        # Chronological architecture evolution & lessons learned
+└── README.md                         # Project overview & deployment guide
 ```
 
-### 2. Bootstrap the VM
-Once the VM is created, SSH into it and run the bootstrap script to create the Swap file and install K3s and FluxCD:
+---
+
+## Quickstart & Production Setup
+
+### 1. Local Development & Testing (Zero Secrets Required)
+
 ```bash
-ssh ubuntu@<VM_PUBLIC_IP>
-bash <(curl -s https://raw.githubusercontent.com/<your-repo>/scripts/bootstrap-vm.sh)
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements-dev.txt
+pip install --no-deps -e .
+
+ruff check src tests
+pytest -v
+psn-exporter --check
 ```
 
-### 3. CI/CD Pipeline
-Any code pushed to the `main` branch will automatically trigger a GitHub Actions workflow that:
-1. Lints and tests the Python exporter.
-2. Builds a multi-arch Docker image.
-3. Pushes the image to GitHub Container Registry (`ghcr.io`).
+To test against your live PSN account safely without writing to Grafana Cloud or BigQuery:
 
-FluxCD will automatically detect the new image and roll it out to the K3s cluster.
+```bash
+export PSN_TOKEN="<YOUR_64_CHAR_NPSSO_TOKEN>"
+psn-exporter --dry-run
+```
+
+### 2. Server Installation (`/home/ubuntu/psn`)
+
+1. Copy runtime config templates on the target server (replace placeholders cleanly):
+   ```bash
+   mkdir -p /home/ubuntu/psn
+   cp deploy/psn.env.example /home/ubuntu/psn/psn.env
+   cp deploy/deploy.sh /home/ubuntu/psn/deploy.sh
+   chmod 0600 /home/ubuntu/psn/psn.env
+   chmod 0755 /home/ubuntu/psn/deploy.sh
+   ```
+2. Place your GCP Service Account JSON (if using BigQuery) at `/home/ubuntu/grafana-key.json` (`chmod 0600`, owned by UID `1001` so it matches the container user cleanly).
+3. Initialize `/home/ubuntu/psn/deploy.env` with a verified digest (or run `/home/ubuntu/psn/deploy.sh <image_ref>` once).
+4. Install and enable the `systemd` units:
+   ```bash
+   sudo cp deploy/systemd/psn-exporter.service /etc/systemd/system/
+   sudo cp deploy/systemd/psn-exporter.timer /etc/systemd/system/
+   sudo systemctl daemon-reload
+   sudo systemctl enable --now psn-exporter.timer
+   ```
+5. Manually trigger a live one-shot verification:
+   ```bash
+   sudo systemctl start psn-exporter.service
+   journalctl -u psn-exporter.service -n 50 --no-pager
+   ```
+
+### 3. Configuring Restricted CI/CD Deployment (Optional)
+
+To let GitHub Actions update the cached image digest on push without giving CI shell access to the host:
+
+1. Generate a dedicated deploy SSH keypair (`ssh-keygen -t ed25519 -C "psn-ci-deploy"`).
+2. Prefix the public key in host `~/.ssh/authorized_keys` so ONLY `deploy.sh` can execute:
+   ```text
+   restrict,command="/home/ubuntu/psn/deploy.sh" ssh-ed25519 AAAA... psn-ci-deploy
+   ```
+3. Configure these Encrypted Secrets inside GitHub **Environment `production`**:
+   - `VM1_HOST`, `VM1_USER`, `VM1_DEPLOY_SSH_KEY`
+   - Optional notification secrets: `NTFY_URL`, `NTFY_TOKEN`
+
+---
+
+## Rotating the ~60-Day Sony NPSSO Token
+
+Sony expires `PSN_TOKEN` (`npsso`) roughly every 60 days:
+1. When expired, `psn-exporter` emits `psn_token_expired = 1` to Prometheus **and** fires a priority alert to `ntfy`.
+2. Obtain a fresh 64-character `npsso` token from your logged-in PlayStation session (`ca.account.sony.com/api/v1/ssocookie`).
+3. Update `PSN_TOKEN=...` in `/home/ubuntu/psn/psn.env` on the server (no container rebuild required).
+4. Verify immediately with `sudo systemctl start psn-exporter.service`.
+
+---
+
+## Making Future Changes Safely
+
+- **Adding a metric:** Add field collection in [`src/psn_exporter/psn_client.py`](src/psn_exporter/psn_client.py), model field in [`src/psn_exporter/models.py`](src/psn_exporter/models.py), Prometheus output in [`src/psn_exporter/sinks/prometheus.py`](src/psn_exporter/sinks/prometheus.py), BigQuery column in [`src/psn_exporter/sinks/bigquery.py`](src/psn_exporter/sinks/bigquery.py), and unit tests under [`tests/`](tests/).
+- **Deploying changes:** Simply commit and push to `main`. GitHub Actions verifies **no secrets + clean lint + all `pytest` cases**, builds a new `linux/amd64` image with an immutable SHA+digest, pulls it once on VM-1, prunes older tags automatically, and alerts you cleanly.

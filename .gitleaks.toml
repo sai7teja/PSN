@@ -1,0 +1,27 @@
+title = "sai7teja/PSN Secret Scanning Policy"
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "psn-npsso-token"
+description = "Sony PlayStation NPSSO 64-char token"
+regex = '''(?i)(psn[_-]?token|npsso)\s*[:=]\s*["']?[A-Za-z0-9_-]{40,}["']?'''
+
+[[rules]]
+id = "grafana-cloud-token"
+description = "Grafana Cloud access policy / service account token"
+regex = '''gl(c|sa)_[A-Za-z0-9_=-]{20,}'''
+
+[[rules]]
+id = "ntfy-bearer-token"
+description = "ntfy bearer token"
+regex = '''tk_[A-Za-z0-9]{20,}'''
+
+[allowlist]
+description = "Ignore intentional documentation examples and placeholder files"
+paths = [
+  '''^deploy/psn\.env\.example$''',
+  '''^JOURNEY\.md$''',
+  '''^tests/''',
+]

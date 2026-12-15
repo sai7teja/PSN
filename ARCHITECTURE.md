@@ -1,54 +1,114 @@
-# Detailed GitOps Architecture & Deployment Guide
+# Production Architecture, Security & Data Reference
 
-This document provides a minute, step-by-step technical breakdown of how this infrastructure is built, secured, and deployed.
+This document details the runtime architecture, security boundary controls, BigQuery warehouse schemas, Prometheus metric catalog, and operational SQL queries for **PSN Analytics Exporter**.
 
-## 1. Infrastructure (Oracle Cloud Free Tier)
-To run a full Kubernetes cluster (K3s) and FluxCD on a machine with only 1GB of RAM, severe optimizations are required.
+---
 
-### Memory Optimization (15GB Swap)
-Because the `VM.Standard.E2.1.Micro` instance comes with a 45GB boot volume but only 1GB of physical RAM, we repurpose 15GB of disk space into virtual memory:
-```bash
-sudo fallocate -l 15G /swapfile
-sudo mkswap /swapfile
-sudo swapon /swapfile
+## 1. Runtime & Resource Architecture
+
+Previously this exporter ran inside a single-node K3s + FluxCD cluster on a 1 vCPU / ~1 GB RAM VM, requiring a 15 GB swapfile and suffering CPU contention during reconciliation.
+
+The current architecture replaces always-on orchestration with a **scheduled one-shot container**:
+
+| Concern | Legacy (K3s + Flux v3) | Hotfix Stage (v4) | Current Production (v5) |
+| :--- | :--- | :--- | :--- |
+| **Orchestration** | K3s + FluxCD (`24/7`) | `systemd.timer` (`06:00 IST`) | `systemd.timer` (`06:00 IST`) |
+| **Idle Memory** | `~600+ MiB` (incl. swap) | `0 MiB` | **`0 MiB`** |
+| **Deployment Integrity** | Bot commits tag to `main` | Host `-v` `.py` mounts over stale SHA image | Code baked in container, pinned `:sha@sha256:digest` |
+| **Daily Network Pulls** | ImagePullPolicy `Always` | Cached fixed SHA tag | **`--pull=missing`** (`0 B/day` when unchanged) |
+| **Container Hardening** | Rootfs writable | Default caps | `--read-only`, `--cap-drop=ALL`, `--no-new-privileges`, UID `1001`, `--memory=192m` |
+| **Data Sinks** | Grafana Cloud (`13m`) | Grafana Cloud (`13m`) | Grafana Cloud + **BigQuery (`unlimited`)** + optional **VictoriaMetrics** |
+| **Failure Alerting** | PromQL alert only | Journal logs | `psn_token_expired=1` + instant **`ntfy`** push |
+
+### How Immutable Cached Updates Work
+
+1. `psn-exporter.service` loads `PSN_EXPORTER_IMAGE` from `/home/ubuntu/psn/deploy.env` and runs Docker with `--pull=missing`. During every normal daily run at `06:00 IST`, Docker starts the already-cached container locally in under a second with **zero outbound GHCR traffic**.
+2. Whenever source code changes are pushed to `main`:
+   - **Gate:** `gitleaks`, `ruff`, `pytest`, and `psn-exporter --check` must all succeed first.
+   - **Build:** Docker Buildx compiles a `linux/amd64` image tagged `ghcr.io/sai7teja/psn-exporter:<40-char-sha>` and outputs its exact content digest `@sha256:<64-hex>`.
+   - **Deploy:** `deploy/deploy.sh` checks `docker image inspect` locally, pulls the new digest **once**, validates `--check` inside `--read-only --cap-drop=ALL`, atomically updates `deploy.env`, and keeps 1 previous image for instant rollback while pruning older ones.
+
+---
+
+## 2. Public-Repository Security Model
+
+Because `sai7teja/PSN` is hosted publicly, secret isolation operates in four independent layers:
+
+1. **Repository Hygiene & Static Gate (`.gitignore` + `.gitleaks.toml`):**
+   - `.gitignore` explicitly blocks `.env`, `.env.*`, `*psn.env*`, `*key*.json`, `*credentials*.json`, `*.pem`, `*.key`, and Terraform state.
+   - `gitleaks` scans every commit and pull request for Sony `NPSSO` patterns, Grafana `glc_`/`glsa_` tokens, and `ntfy` `tk_` tokens.
+2. **Container & Host Least Privilege (`UID 1001`, `:ro`, `--read-only`):**
+   - `Dockerfile` creates `appuser` (`1001:1001`) matching typical Ubuntu cloud UIDs so read-only host keys mounted with `chmod 0600` work cleanly without loosening permissions to `0644`.
+   - Runtime filesystem is mounted `--read-only` with a `16 MiB` `noexec,nosuid` `/tmp` tmpfs and `--cap-drop=ALL`.
+3. **Runtime Redaction (`redact_secrets`):**
+   - `src/psn_exporter/config.py` strips any configured secret or known token prefix from error logs and outgoing `ntfy` alerts before emitting them.
+4. **Restricted SSH Deploy Key (No Shell Access to Host):**
+   - The `VM1_DEPLOY_SSH_KEY` secret lives strictly in GitHub Actions **`production`** environment (never exposed to `pull_request` forks) and is restricted on the host via `authorized_keys`:
+     ```text
+     restrict,command="/home/ubuntu/psn/deploy.sh" ssh-ed25519 ...
+     ```
+   - `deploy/deploy.sh` enforces strict regex matching on `SSH_ORIGINAL_COMMAND`:
+     `^ghcr\.io/sai7teja/psn-exporter:[0-9a-f]{40}@sha256:[0-9a-f]{64}$`
+     Any arbitrary command, shell metacharacter, or alternate image registry is rejected immediately (`exit 2`).
+
+---
+
+## 3. Data Sink Specifications
+
+### A. BigQuery Warehouse (`BQ_ENABLED=true`)
+
+Both tables are auto-created if absent (`DAY`-partitioned on `snapshot_date`) and updated idempotently via temporary staging `load_table_from_json` + SQL `MERGE` (safe for BigQuery free-tier / Sandbox without streaming-buffer locks, and safe to re-run multiple times per day).
+
+#### Table 1: `psn_account_daily` (`MERGE` key: `snapshot_date`)
+- **Partitioning:** `DAY(snapshot_date)`
+- **Columns:** `snapshot_date` (`DATE`), `synced_at` (`TIMESTAMP`), `trophy_level`, `trophy_progress_pct`, `trophy_tier`, `bronze_trophies`, `silver_trophies`, `gold_trophies`, `platinum_trophies`, `total_trophies`, `trophy_points_total`, `is_plus` (`BOOL`), `registered_devices_count`, `friends_count`, `friends_online_count`, `friend_requests_pending`, `games_total`, `games_completed`, `games_in_progress`, `games_unplayed`, `library_completion_rate_pct` (`FLOAT64`), `total_playtime_hours` (`FLOAT64`), `ps5_playtime_hours` (`FLOAT64`), `ps4_playtime_hours` (`FLOAT64`), `other_playtime_hours` (`FLOAT64`), `games_played_last_30d`, `sync_duration_seconds` (`FLOAT64`), `api_calls_used`, `sync_errors_count`.
+
+#### Table 2: `psn_game_daily` (`MERGE` key: `(snapshot_date, game_key)`)
+- **Partitioning & Clustering:** `DAY(snapshot_date)`, clustered on `(platform, title_name)`
+- **Deterministic Game Join:** Merges PSNAWP `trophy_titles()` (`np_communication_id`) and `title_stats()` (`product_title_id`) on normalized title + platform (allowing cross-platform unique joins such as PS4 titles played on PS5 while preserving distinct multi-stack editions).
+- **Columns:** `snapshot_date` (`DATE`), `game_key` (`STRING`), `title_name` (`STRING`), `np_communication_id` (`STRING`), `product_title_id` (`STRING`), `platform` (`STRING`), `trophy_progress_pct` (`FLOAT64`), `earned_{bronze,silver,gold,platinum}` (`INT64`), `defined_{bronze,silver,gold,platinum}` (`INT64`), `play_time_minutes` (`FLOAT64`), `play_count` (`INT64`), `avg_session_minutes` (`FLOAT64`), `first_played_at` (`TIMESTAMP`), `last_played_at` (`TIMESTAMP`), `trophy_last_updated_at` (`TIMESTAMP`), `played_last_30d` (`BOOL`), `synced_at` (`TIMESTAMP`).
+
+#### Useful BigQuery SQL Queries
+
+**Daily Hours Played (Derived via `LAG` window):**
+```sql
+SELECT
+  snapshot_date,
+  ROUND(total_playtime_hours - LAG(total_playtime_hours) OVER (ORDER BY snapshot_date), 2) AS hours_played_delta,
+  total_trophies - LAG(total_trophies) OVER (ORDER BY snapshot_date) AS trophies_earned_delta,
+  trophy_points_total
+FROM `<PROJECT>.<DATASET>.psn_account_daily`
+ORDER BY snapshot_date DESC
+LIMIT 90;
 ```
-Without this swap file, K3s and FluxCD will immediately crash with `Out of Memory (OOM)` errors.
 
-### K3s Installation
-We install a stripped-down version of K3s. By disabling `traefik`, `servicelb`, and `metrics-server`, we save approximately 400MB of RAM.
-```bash
-curl -sfL https://get.k3s.io | sh -s - server --disable traefik --disable servicelb --disable metrics-server
+**Most-Played Games Over Any Date Window:**
+```sql
+WITH deltas AS (
+  SELECT
+    snapshot_date,
+    title_name,
+    platform,
+    play_time_minutes - LAG(play_time_minutes) OVER (PARTITION BY game_key ORDER BY snapshot_date) AS mins_delta
+  FROM `<PROJECT>.<DATASET>.psn_game_daily`
+  WHERE snapshot_date >= DATE_SUB(CURRENT_DATE('Asia/Kolkata'), INTERVAL 31 DAY)
+)
+SELECT
+  title_name,
+  platform,
+  ROUND(SUM(GREATEST(mins_delta, 0)) / 60.0, 2) AS hours_played_last_30d
+FROM deltas
+WHERE mins_delta IS NOT NULL
+GROUP BY 1, 2
+HAVING hours_played_last_30d > 0
+ORDER BY hours_played_last_30d DESC;
 ```
 
-## 2. Secrets Architecture Strategy
+### B. Prometheus Remote Write Catalog
 
-For this deployment, we rely on **Native Kubernetes Secrets manually populated via SSH**. 
-Because this cluster runs on an Oracle `VM.Standard.E2.1.Micro` instance (1 OCPU, 1GB RAM), we face severe CPU and memory constraints. 
+Preserves 100% metric compatibility with [`dashboards/grafana-dashboard-v2.json`](dashboards/grafana-dashboard-v2.json) and [`dashboards/unified-dashboard.json`](dashboards/unified-dashboard.json):
 
-### Why not fully automated GitOps Secrets? (The Constraints)
-If we were running on a powerful VM or managed Kubernetes service (EKS/GKE), we would use one of the following approaches:
-1. **Secrets Store CSI Driver (GCP Secret Manager / HashiCorp Vault):** This allows pods to fetch secrets dynamically at runtime from external cloud vaults. 
-   - *Limitation:* The CSI Driver runs DaemonSets and sidecars that constantly sync and authenticate. Under 1 OCPU starvation, the crypto and API handshakes time out, throwing pods into `CreateContainerConfigError` loops.
-2. **Bitnami SealedSecrets / External Secrets Operator:** This allows you to commit encrypted secrets directly to GitHub. A controller inside the cluster decrypts them and converts them into native Kubernetes Secrets.
-   - *Limitation:* The controller demands continuous memory and CPU to watch for changes and run decryption cycles, which frequently causes `Out of Memory (OOM)` errors on 1GB instances alongside FluxCD.
-
-### The Chosen Approach: Native Manual Secrets (Option 1)
-To ensure absolute stability, we bypass heavy controllers and keep our credentials off GitHub entirely.
-- **Identity & Tokens:** We store the `PSN_TOKEN` and `GRAFANA_TOKEN` locally on the VM.
-- **Process:** Whenever a token expires, we SSH into the VM and run a fast `kubectl create secret generic...` command to securely inject the token into the K3s datastore.
-- **Pod Integration:** The `psn-exporter` pod natively maps these lightweight K8s Secrets directly into environment variables with zero CPU overhead.
-
-While it lacks the "cool factor" of fully automated GitOps decryption, it is the *only* stable way to manage secrets securely within a 1GB/1-OCPU constraint without constant node crashes.
-
-## 3. CI/CD Pipeline (GitHub Actions)
-The deployment is 100% automated via GitOps.
-
-1. **Build:** When code is pushed to the `main` branch, `.github/workflows/ci.yml` triggers.
-2. **Push:** It uses Docker Buildx to compile the Python script into a container image and pushes it to the GitHub Container Registry (`ghcr.io`).
-3. **Kustomize Update:** The pipeline uses `kustomize edit set image` to update the `k8s/base/kustomization.yaml` file with the exact Git SHA of the new image, and commits the change back to the repository.
-4. **FluxCD Sync:** FluxCD (running on the Oracle VM) detects the commit, pulls the new `kustomization.yaml`, and gracefully rolls out the new container to the cluster!
-
-## 4. Alerting
-If the PSN Token expires (every ~60 days), the `psnawp` library will throw a 401 Authentication Error.
-The Python exporter catches this error and pushes a custom metric to Grafana: `psn_token_expired = 1`.
-A Grafana Alert rule monitors this metric and will immediately dispatch an email/Discord notification so the token can be rotated via Google Cloud Secret Manager.
+- **Account & Trophies:** `psn_account_trophy_level`, `psn_account_trophy_progress`, `psn_account_trophy_tier`, `psn_account_trophies_earned{type}`, `psn_trophies_total{type}`, `psn_trophy_points_total`, `psn_account_is_plus`, `psn_account_registered_devices_total`, `psn_primary_console_device{model}`, `psn_console_activation_timestamp{model}`, `psn_friends_count`, `psn_friends_online_count`, `psn_friend_requests_pending_count`.
+- **Library & Backlog:** `psn_games_total`, `psn_games_completed_total`, `psn_games_in_progress_total`, `psn_games_unplayed_total`, `psn_library_completion_rate_percent`, `psn_game_trophy_progress_percent`, `psn_title_progress_percent`, `psn_game_trophies_earned`, `psn_title_earned_trophies`, `psn_game_trophies_defined`, `psn_game_trophy_last_updated_timestamp`.
+- **Playtime & Velocity:** `psn_playtime_total_hours`, `psn_playtime_platform_hours{platform}`, `psn_games_played_last_30d_count`, `psn_game_play_time_minutes`, `psn_play_time_minutes`, `psn_game_play_count`, `psn_play_count`, `psn_game_avg_session_minutes`, `psn_game_first_played_timestamp`, `psn_game_last_played_timestamp`, `psn_game_playtime_rank{title,platform}` (Top 25).
+- **Sync Health:** `psn_data_last_sync_success`, `psn_token_expired`, `psn_data_last_sync_timestamp`, `psn_data_last_sync`, `psn_sync_duration_seconds`, `psn_api_calls_per_sync`, `psn_sync_errors_total{error_type}`.

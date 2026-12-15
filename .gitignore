@@ -1,8 +1,41 @@
+# ==============================================================================
+# Secrets, Keys, & Runtime Config (NEVER commit to public repo)
+# ==============================================================================
 .env
-.oci/
-terraform-oci/.terraform/
-terraform-oci/terraform.tfstate*
-terraform-oci/*.tfvars
-__pycache__/
+.env.*
+!.env.example
+*psn.env*
+!*psn.env.example
+deploy.env
+*key*.json
+*secret*.json
+*credentials*.json
+gcp-sa-*.json
+service-account-*.json
 *.pem
+*.key
+*.p12
+
+# ==============================================================================
+# Infrastructure State & Local Caches
+# ==============================================================================
+.oci/
+.terraform/
+*.tfstate*
+*.tfvars
+
+# ==============================================================================
+# Python & Tooling
+# ==============================================================================
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
 *.log

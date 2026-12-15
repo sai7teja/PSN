@@ -77,3 +77,19 @@ Even with FluxCD installed, we were still hitting API timeouts and deployment is
 Once the application stabilized and connected to PSN, it failed to push metrics with a `401 Unauthorized` error.
 - **The Problem:** We had injected the `glsa_...` (Service Account) token into the Kubernetes secret. While this token was perfect for the AI MCP Server to *read* UI dashboards (as a Viewer), it was strictly blocked from pushing backend data.
 - **The Solution:** We documented the explicit difference in token architectures. We generated a brand new **Cloud Access Policy Token** (`glc_...`) with the `MetricsPublisher` role specifically for the backend exporter, and updated the cluster secret. The exporter instantly authenticated and pushed all 394 PSN metrics to the dashboard!
+
+---
+
+## 15. Leaving K3s Behind (`0 MiB` Idle RAM via `systemd` Oneshot)
+Running even a stripped K3s + FluxCD control plane on a 1 OCPU / ~1 GB RAM VM consumed hundreds of MB of memory and forced continuous swap paging for a script that only needed to run once per day.
+- **Pivot:** Decommissioned the K3s/Flux stack on that host and migrated the exporter to a daily `systemd.timer` (`06:00 Asia/Kolkata`) executing `docker run --rm` as a `Type=oneshot` unit on VM-1 (`0 MiB` RAM for 23h59m/day).
+
+## 16. Fixing Sony Rate Limits (`v4`) & Eliminating Host `-v` Drift
+During the transition from `v3` to `v4`, per-trophy loops were replaced with summary-level PSNAWP calls (`~8` API calls total in `~10s`, `<3%` of Sony's 300 req/15m ceiling), and playtime + library completion analytics (`~1,419` series) were added.
+- **Technical Debt Observed:** Production temporarily mounted hotfixed `exporter.py` and `run_once.py` from host disk (`-v ...:/app/...:ro`) on top of an outdated July container image (`7d5e211...`), while GitHub stayed frozen at `v3` alongside dead K3s/Flux manifests and untracked local keys.
+
+## 17. Modular Dual-Write (`Prometheus + BigQuery`) & Hardened CI/CD (`v5`)
+To eliminate configuration drift, secure a public repository, and retain lifetime historical analytics beyond Grafana Cloud's 13-month window:
+- **Code Modularization:** Refactored `src/psn_exporter/` into clean `psn_client`, `sinks/prometheus`, `sinks/bigquery`, `notify`, and `config` modules with `17` offline mocked `pytest` cases and `ruff` linting.
+- **BigQuery Warehouse:** Added idempotent daily `MERGE` upserts (`psn_account_daily` and `psn_game_daily`, `DAY`-partitioned) via temporary staging loads (avoiding BigQuery free-tier streaming buffer locks) using read-only UID-matched (`1001`) service account mounts.
+- **Test-Gated CI & Zero Daily Bandwidth:** Configured GitHub Actions so **`gitleaks` + `ruff` + `pytest` must pass before Docker builds** immutable `:<sha>` images, and deployments pin `:<sha>@sha256:<digest>` over a `restrict,command="/home/ubuntu/psn/deploy.sh"` SSH key so daily timer runs execute purely from local cache (`--pull=missing`) with zero network pulls.
