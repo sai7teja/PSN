@@ -68,7 +68,60 @@ Both tables are auto-created if absent (`DAY`-partitioned on `snapshot_date`) an
 - **Deterministic Game Join:** Merges PSNAWP `trophy_titles()` (`np_communication_id`) and `title_stats()` (`product_title_id`) on normalized title + platform (allowing cross-platform unique joins such as PS4 titles played on PS5 while preserving distinct multi-stack editions).
 - **Columns:** `snapshot_date` (`DATE`), `game_key` (`STRING`), `title_name` (`STRING`), `np_communication_id` (`STRING`), `product_title_id` (`STRING`), `platform` (`STRING`), `trophy_progress_pct` (`FLOAT64`), `earned_{bronze,silver,gold,platinum}` (`INT64`), `defined_{bronze,silver,gold,platinum}` (`INT64`), `play_time_minutes` (`FLOAT64`), `play_count` (`INT64`), `avg_session_minutes` (`FLOAT64`), `first_played_at` (`TIMESTAMP`), `last_played_at` (`TIMESTAMP`), `trophy_last_updated_at` (`TIMESTAMP`), `played_last_30d` (`BOOL`), `synced_at` (`TIMESTAMP`).
 
+### Table 3: `psn_trophies` (`MERGE` key: `(np_communication_id, platform, trophy_id)`)
+- **Clustering:** `(np_communication_id, earned, trophy_type)`
+- **Individual Trophy Timeline & Rarity:** Captured via `client.trophies(..., include_progress=True, trophy_group_id="all")` in safe incremental chunks (`<= 8` games / `<= 35` HTTP calls per run). Stores both earned and unearned trophies so nothing needs live scraping.
+- **Columns:** `np_communication_id`, `platform`, `trophy_id`, `trophy_group_id` (`default`, `001`+ DLC), `title_name`, `trophy_name`, `trophy_detail`, `trophy_type`, `trophy_points` (`15/30/90/300`), `trophy_hidden`, `earned`, `earned_at` (`TIMESTAMP`), `earned_date_local` (`DATE`), `earned_month_local` (`YYYY-MM`), `earned_year_local`, `earned_hour_local` (`0..23`), `earned_weekday_local` (`Mon..Sun`), `progressed_at`, `progress`, `progress_rate`, `progress_target_value` (PS5 progress steps), `trophy_rarity`, `trophy_earn_rate` (`FLOAT64`), `rarity_bucket` (`Ultra Rare` `<5%` to `Common` `>=50%`), `trophy_icon_url`, `trophy_reward_name`, `trophy_reward_img_url`, `trophy_set_version`, `synced_at`.
+
+### Table 4: `psn_trophy_groups` (`MERGE` key: `(np_communication_id, platform, trophy_group_id)`)
+- Stores base-game and DLC expansion completion splits whenever `has_trophy_groups = true`.
+
+### Table 5: `psn_trophy_sync_state` (`MERGE` key: `(np_communication_id, platform)`)
+- Stores `last_updated_ms`, `earned_total`, `defined_total`, `trophy_set_version`, and `detail_synced_at`. Unchanged games cost **`0` API calls** on subsequent runs.
+
 #### Useful BigQuery SQL Queries
+
+**Trophies Earned by Time of Day & Day of Week (PSNProfiles Stats Parity):**
+```sql
+-- Hourly distribution (12AM..11PM local TZ)
+SELECT earned_hour_local, COUNT(*) AS trophies, SUM(trophy_points) AS points
+FROM `<PROJECT>.<DATASET>.psn_trophies`
+WHERE earned = TRUE
+GROUP BY 1
+ORDER BY 1;
+
+-- Day-of-week distribution (Mon..Sun)
+SELECT earned_weekday_local, COUNT(*) AS trophies, SUM(trophy_points) AS points
+FROM `<PROJECT>.<DATASET>.psn_trophies`
+WHERE earned = TRUE
+GROUP BY 1;
+```
+
+**Monthly Activity & Cumulative Trophy Progression:**
+```sql
+WITH monthly AS (
+  SELECT earned_month_local AS month, COUNT(*) AS earned_count, SUM(trophy_points) AS points
+  FROM `<PROJECT>.<DATASET>.psn_trophies`
+  WHERE earned = TRUE
+  GROUP BY 1
+)
+SELECT
+  month,
+  earned_count,
+  SUM(earned_count) OVER (ORDER BY month) AS cumulative_trophies,
+  SUM(points) OVER (ORDER BY month) AS cumulative_points
+FROM monthly
+ORDER BY month;
+```
+
+**Trophies by Rarity & Unearned Trophy Backlog:**
+```sql
+SELECT rarity_bucket, COUNT(*) AS earned_trophies, ROUND(AVG(trophy_earn_rate), 2) AS avg_earn_rate_pct
+FROM `<PROJECT>.<DATASET>.psn_trophies`
+WHERE earned = TRUE
+GROUP BY 1
+ORDER BY avg_earn_rate_pct ASC;
+```
 
 **Daily Hours Played (Derived via `LAG` window):**
 ```sql
@@ -109,6 +162,6 @@ ORDER BY hours_played_last_30d DESC;
 Preserves 100% metric compatibility with [`dashboards/grafana-dashboard-v2.json`](dashboards/grafana-dashboard-v2.json) and [`dashboards/unified-dashboard.json`](dashboards/unified-dashboard.json):
 
 - **Account & Trophies:** `psn_account_trophy_level`, `psn_account_trophy_progress`, `psn_account_trophy_tier`, `psn_account_trophies_earned{type}`, `psn_trophies_total{type}`, `psn_trophy_points_total`, `psn_account_is_plus`, `psn_account_registered_devices_total`, `psn_primary_console_device{model}`, `psn_console_activation_timestamp{model}`, `psn_friends_count`, `psn_friends_online_count`, `psn_friend_requests_pending_count`.
-- **Library & Backlog:** `psn_games_total`, `psn_games_completed_total`, `psn_games_in_progress_total`, `psn_games_unplayed_total`, `psn_library_completion_rate_percent`, `psn_game_trophy_progress_percent`, `psn_title_progress_percent`, `psn_game_trophies_earned`, `psn_title_earned_trophies`, `psn_game_trophies_defined`, `psn_game_trophy_last_updated_timestamp`.
+- **Library & Backlog:** `psn_games_total`, `psn_unearned_trophies_total`, `psn_games_platform_count{platform}`, `psn_games_completion_bucket{bucket}`, `psn_games_completed_total`, `psn_games_in_progress_total`, `psn_games_unplayed_total`, `psn_library_completion_rate_percent`, `psn_game_trophy_progress_percent`, `psn_title_progress_percent`, `psn_game_trophies_earned`, `psn_title_earned_trophies`, `psn_game_trophies_defined`, `psn_game_trophy_last_updated_timestamp`.
 - **Playtime & Velocity:** `psn_playtime_total_hours`, `psn_playtime_platform_hours{platform}`, `psn_games_played_last_30d_count`, `psn_game_play_time_minutes`, `psn_play_time_minutes`, `psn_game_play_count`, `psn_play_count`, `psn_game_avg_session_minutes`, `psn_game_first_played_timestamp`, `psn_game_last_played_timestamp`, `psn_game_playtime_rank{title,platform}` (Top 25).
-- **Sync Health:** `psn_data_last_sync_success`, `psn_token_expired`, `psn_data_last_sync_timestamp`, `psn_data_last_sync`, `psn_sync_duration_seconds`, `psn_api_calls_per_sync`, `psn_sync_errors_total{error_type}`.
+- **Sync Health & Quota:** `psn_data_last_sync_success`, `psn_token_expired`, `psn_rate_limited`, `psn_data_last_sync_timestamp`, `psn_data_last_sync`, `psn_sync_duration_seconds`, `psn_api_calls_per_sync`, `psn_detail_games_fetched`, `psn_detail_games_pending`, `psn_detail_trophies_synced_chunk`, `psn_sync_errors_total{error_type}`.

@@ -12,10 +12,13 @@ A modular, test-gated, production-hardened PlayStation Network analytics pipelin
 
 1. **Zero Idle Footprint (`0 MiB` RAM between runs):** Runs once per day at `06:00 IST` (`systemd.timer` + `Type=oneshot`) using a locked-down rootless container (`--memory=192m --cpus=0.5 --read-only --cap-drop=ALL`), exiting cleanly after ~10 seconds.
 2. **Zero Daily Pull Bandwidth (`--pull=missing`):** CI pushes immutable `:<git-sha>` tags to GHCR and pins `<sha>@sha256:<digest>` on the host. Daily scheduled runs execute purely from local Docker cache (`0` registry calls, `0` bytes downloaded).
-3. **Rate-Limit-Safe Sony Collection (`~8` API calls):** Uses `PSNAWP` summary endpoints (`trophy_summary`, `get_profile_legacy`, `get_account_devices`, `friend_requests`, `friends_list`, `get_presences`, `trophy_titles`, `title_stats`) with deliberate pacing — avoiding `N+1` per-trophy API loops and staying under `3%` of Sony's quota.
+3. **Rate-Limit-Safe Chunked Sony Collection (`< 12%` of Sony's 300 req / 15 min quota):**
+   - Always fetches core account, profile, devices, friends, library (`trophy_titles`), and playtime (`title_stats`) in ~10 HTTP calls.
+   - Uses BigQuery's `psn_trophy_sync_state` cursor to **skip unchanged games (`0` extra calls)** and fetch full trophy timestamps (`include_progress=True`), Sony rarity %, and DLC group breakdowns in polite, budget-capped chunks (`PSN_CHUNK_GAMES_LIMIT=8`, `PSN_MAX_HTTP_CALLS_PER_RUN=35`, `2.0s` delay, automatic `429` circuit-breaker).
+   - Initial backfill completes cleanly over a few chunks with zero risk of rate-limit blocks; steady-state daily runs take ~10–13 calls total.
 4. **Dual-Write Analytics (`13-month` real-time + `unlimited` lifetime SQL):**
-   - **Grafana Cloud Prometheus (`remote_write`):** Pushes real-time gaming, library, playtime, and exporter health series (`psn_*`) powering live dashboards and token-expiry alerts. *(Optional mirror to self-hosted VictoriaMetrics via `VICTORIA_URL`.)*
-   - **Google BigQuery (`DAY`-partitioned `MERGE`):** Upserts daily snapshots into `psn_account_daily` and `psn_game_daily` so multi-year playtime deltas, monthly platinum velocity, and SQL analytics survive well beyond Grafana Cloud's 13-month retention window.
+   - **Grafana Cloud Prometheus (`remote_write`):** Pushes low-cardinality gaming, library, completion bucket, platform, playtime, and exporter health series (`psn_*`) without exceeding Grafana Cloud's 10k active-series cap. *(Optional mirror to VictoriaMetrics via `VICTORIA_URL`.)*
+   - **Google BigQuery (5 tables via staging load + atomic `MERGE`):** Stores daily snapshots (`psn_account_daily`, `psn_game_daily`), **every earned & unearned trophy with exact unlock timestamps & rarity (`psn_trophies`)**, **DLC trophy groups (`psn_trophy_groups`)**, and incremental sync state (`psn_trophy_sync_state`). Supports hourly/weekday trophy heatmaps, monthly progression curves, unearned backlog tracking, and daily playtime `LAG()` deltas forever.
 5. **Public-Repo Secret Safety:** Runtime tokens (`0600` host file), GCP credentials (`:ro` UID `1001` bind mount), and deploy keys never enter Git. Every PR/push passes **`gitleaks`**, **`ruff`**, **`pytest`**, and container self-checks **before** any Docker image is built.
 
 ---
@@ -44,9 +47,9 @@ flowchart TB
     end
 
     subgraph External["APIs, Warehouses & Alerting"]
-        Sony["Sony PSN API (PSNAWP, ~8 API calls / ~10s)"]
+        Sony["Sony PSN API (PSNAWP — ~10 core + chunked trophies <= 35 calls)"]
         Prom["Grafana Cloud Prometheus (+ Optional VictoriaMetrics)"]
-        BQ["Google BigQuery (psn_account_daily & psn_game_daily)"]
+        BQ["Google BigQuery (account, game, trophies, DLC groups & sync state)"]
         Ntfy["ntfy Push Alerts (Failure / 60-Day NPSSO Token Expiry)"]
     end
 

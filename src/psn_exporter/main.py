@@ -12,6 +12,7 @@ from .psn_client import fetch_snapshot
 from .sinks import (
     build_account_row,
     build_metrics,
+    load_sync_state,
     merge_game_records,
     push_prometheus,
     sync_to_bigquery,
@@ -31,12 +32,23 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--check",
         action="store_true",
-        help="Validate imports and optionally loaded environment shape, then exit 0.",
+        help="Validate imports and configuration structure, then exit 0.",
     )
     parser.add_argument(
         "--dry-run",
         action="store_true",
         help="Fetch PSN data and validate payloads without writing to Grafana Cloud or BigQuery.",
+    )
+    parser.add_argument(
+        "--no-details",
+        action="store_true",
+        help="Skip chunked per-trophy and DLC detail fetches (summary calls only).",
+    )
+    parser.add_argument(
+        "--chunk-limit",
+        type=int,
+        default=None,
+        help="Override PSN_CHUNK_GAMES_LIMIT for this run.",
     )
     return parser.parse_args(argv)
 
@@ -57,7 +69,35 @@ def run(args: argparse.Namespace, settings: Settings) -> int:
     logger.info("PSN Exporter: Daily One-Shot Execution Initiated")
     logger.info("=" * 60)
 
-    snapshot = fetch_snapshot(settings.psn_token, timezone_name=settings.timezone_name)
+    existing_states = {}
+    if settings.bigquery_enabled:
+        try:
+            existing_states = load_sync_state(settings)
+        except Exception as exc:
+            logger.warning(
+                "Could not read BigQuery sync state (proceeding with chunk cap): %s",
+                redact_secrets(str(exc), settings),
+            )
+
+    chunk_limit = (
+        max(0, args.chunk_limit)
+        if args.chunk_limit is not None
+        else settings.chunk_games_limit
+    )
+    if args.dry_run:
+        chunk_limit = min(chunk_limit, 2)
+
+    snapshot = fetch_snapshot(
+        settings.psn_token,
+        timezone_name=settings.timezone_name,
+        existing_states=existing_states,
+        fetch_details=settings.fetch_details and not args.no_details,
+        chunk_games_limit=chunk_limit,
+        max_http_calls_per_run=settings.max_http_calls_per_run,
+        stale_refresh_days=settings.stale_refresh_days,
+        sleep_seconds=settings.api_sleep_light,
+        sleep_detail_seconds=settings.api_sleep_detail,
+    )
     metrics = build_metrics(snapshot)
 
     if not snapshot.success:
@@ -71,7 +111,10 @@ def run(args: argparse.Namespace, settings: Settings) -> int:
                     victoria_url=settings.victoria_url,
                 )
             except Exception as prom_exc:
-                logger.warning("Failed pushing error telemetry: %s", redact_secrets(str(prom_exc), settings))
+                logger.warning(
+                    "Failed pushing error telemetry: %s",
+                    redact_secrets(str(prom_exc), settings),
+                )
 
         title = "PSN NPSSO Token Expired" if snapshot.token_expired else "PSN Exporter Failed"
         tags = "warning,key" if snapshot.token_expired else "rotating_light,x"
@@ -93,10 +136,13 @@ def run(args: argparse.Namespace, settings: Settings) -> int:
 
     if args.dry_run:
         logger.info(
-            "Dry-run summary (%s): %d Prometheus series, 1 account row, %d BigQuery game rows.",
+            "Dry-run (%s): %d metrics, 1 acct, %d games, %d detail trophies (%d chunked, %d pending).",
             acct_row["snapshot_date"],
             len(metrics),
             len(game_rows),
+            len(snapshot.trophy_details),
+            snapshot.detail_games_fetched,
+            snapshot.detail_games_pending,
         )
         return 0
 
@@ -134,13 +180,25 @@ def run(args: argparse.Namespace, settings: Settings) -> int:
         )
         return 1
 
+    if snapshot.rate_limited:
+        send_ntfy(
+            settings,
+            title="PSN Exporter Rate-Limit Guard Triggered",
+            message=(
+                f"Halted detail chunk safely at {snapshot.api_calls_used} calls "
+                f"({snapshot.detail_games_fetched} fetched, {snapshot.detail_games_pending} pending)."
+            ),
+            priority=3,
+            tags="warning,hourglass",
+        )
+
     if settings.ntfy_notify_on_success:
         send_ntfy(
             settings,
             title=f"PSN Sync OK ({snapshot.snapshot_date})",
             message=(
-                f"Synced {len(metrics)} metrics & {len(game_rows)} games "
-                f"(Level {snapshot.trophy_level}, {snapshot.total_playtime_hours}h total)."
+                f"Synced {len(metrics)} metrics, {len(game_rows)} games, "
+                f"{len(snapshot.trophy_details)} trophy details ({snapshot.detail_games_pending} pending)."
             ),
             priority=2,
             tags="video_game,white_check_mark",

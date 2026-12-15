@@ -20,12 +20,13 @@ def _point(name: str, value: int | float, ts_ms: int, **labels: str) -> dict[str
 
 
 def build_metrics(snapshot: AccountSnapshot) -> list[dict[str, Any]]:
-    """Transform an AccountSnapshot into Prometheus Remote Write time-series samples."""
+    """Transform an AccountSnapshot into low-cardinality Prometheus Remote Write samples."""
     ts = snapshot.timestamp_ms
     if not snapshot.success:
         return [
             _point("psn_data_last_sync_success", 0, ts),
             _point("psn_token_expired", 1 if snapshot.token_expired else 0, ts),
+            _point("psn_rate_limited", 1 if snapshot.rate_limited else 0, ts),
             _point("psn_sync_errors_total", 1, ts, error_type="general"),
         ]
 
@@ -74,8 +75,16 @@ def build_metrics(snapshot: AccountSnapshot) -> list[dict[str, Any]]:
         metrics.append(_point("psn_friends_count", snapshot.friends_count, ts))
         metrics.append(_point("psn_friends_online_count", snapshot.friends_online_count, ts))
 
-    # Trophy library metrics
+    # Library & PSNProfiles summary gauges
     metrics.append(_point("psn_games_total", len(snapshot.trophy_games), ts))
+    metrics.append(_point("psn_unearned_trophies_total", snapshot.unearned_trophies_total, ts))
+
+    for plat_name, cnt in snapshot.platform_game_counts.items():
+        metrics.append(_point("psn_games_platform_count", cnt, ts, platform=plat_name))
+
+    for bucket_name, cnt in snapshot.completion_buckets.items():
+        metrics.append(_point("psn_games_completion_bucket", cnt, ts, bucket=bucket_name))
+
     for game in snapshot.trophy_games:
         labels = {
             "title": game.title_name,
@@ -83,7 +92,9 @@ def build_metrics(snapshot: AccountSnapshot) -> list[dict[str, Any]]:
             "platform": game.platform,
         }
         metrics.append(_point("psn_game_trophy_progress_percent", game.progress_pct, ts, **labels))
-        metrics.append(_point("psn_title_progress_percent", game.progress_pct, ts, title=game.title_name))
+        metrics.append(
+            _point("psn_title_progress_percent", game.progress_pct, ts, title=game.title_name)
+        )
 
         for t_type, cnt in (
             ("platinum", game.earned_platinum),
@@ -134,7 +145,9 @@ def build_metrics(snapshot: AccountSnapshot) -> list[dict[str, Any]]:
                     _point("psn_game_play_time_minutes", game.play_time_minutes, ts, **labels)
                 )
                 metrics.append(
-                    _point("psn_play_time_minutes", game.play_time_minutes, ts, title=game.title_name)
+                    _point(
+                        "psn_play_time_minutes", game.play_time_minutes, ts, title=game.title_name
+                    )
                 )
 
             metrics.append(_point("psn_game_play_count", game.play_count, ts, **labels))
@@ -173,17 +186,21 @@ def build_metrics(snapshot: AccountSnapshot) -> list[dict[str, Any]]:
                 )
             )
 
-    # Sync health & audit telemetry
+    # Sync health, chunk progress & quota metrics
     sync_epoch_s = int(ts // 1000)
     total_errs = sum(snapshot.sync_errors.values())
     metrics.extend(
         [
             _point("psn_data_last_sync_success", 1, ts),
             _point("psn_token_expired", 0, ts),
+            _point("psn_rate_limited", 1 if snapshot.rate_limited else 0, ts),
             _point("psn_data_last_sync_timestamp", sync_epoch_s, ts),
             _point("psn_data_last_sync", sync_epoch_s, ts),
             _point("psn_sync_duration_seconds", snapshot.sync_duration_seconds, ts),
             _point("psn_api_calls_per_sync", snapshot.api_calls_used, ts),
+            _point("psn_detail_games_fetched", snapshot.detail_games_fetched, ts),
+            _point("psn_detail_games_pending", snapshot.detail_games_pending, ts),
+            _point("psn_detail_trophies_synced_chunk", len(snapshot.trophy_details), ts),
             _point("psn_sync_errors_total", total_errs, ts, error_type="none"),
         ]
     )

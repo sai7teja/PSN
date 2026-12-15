@@ -20,6 +20,22 @@ def _env_bool(name: str, default: bool = False) -> bool:
     return raw.strip().lower() in {"1", "true", "yes", "on"}
 
 
+def _env_int(name: str, default: int, *, minimum: int = 0) -> int:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = int(raw.strip())
+    return max(minimum, val)
+
+
+def _env_float(name: str, default: float, *, minimum: float = 0.0) -> float:
+    raw = os.getenv(name)
+    if raw is None or not raw.strip():
+        return default
+    val = float(raw.strip())
+    return max(minimum, val)
+
+
 @dataclass(frozen=True)
 class Settings:
     """Validated runtime settings sourced strictly from environment variables."""
@@ -35,6 +51,15 @@ class Settings:
     bigquery_location: str = "US"
     bigquery_account_table: str = "psn_account_daily"
     bigquery_game_table: str = "psn_game_daily"
+    bigquery_trophy_table: str = "psn_trophies"
+    bigquery_group_table: str = "psn_trophy_groups"
+    bigquery_state_table: str = "psn_trophy_sync_state"
+    chunk_games_limit: int = 8
+    max_http_calls_per_run: int = 35
+    api_sleep_light: float = 0.5
+    api_sleep_detail: float = 2.0
+    stale_refresh_days: int = 90
+    fetch_details: bool = True
     ntfy_url: str | None = None
     ntfy_token: str | None = None
     ntfy_topic: str = "infrastructure"
@@ -60,6 +85,22 @@ class Settings:
             bigquery_game_table=(
                 os.getenv("BQ_GAME_TABLE", "psn_game_daily").strip() or "psn_game_daily"
             ),
+            bigquery_trophy_table=(
+                os.getenv("BQ_TROPHY_TABLE", "psn_trophies").strip() or "psn_trophies"
+            ),
+            bigquery_group_table=(
+                os.getenv("BQ_GROUP_TABLE", "psn_trophy_groups").strip() or "psn_trophy_groups"
+            ),
+            bigquery_state_table=(
+                os.getenv("BQ_STATE_TABLE", "psn_trophy_sync_state").strip()
+                or "psn_trophy_sync_state"
+            ),
+            chunk_games_limit=_env_int("PSN_CHUNK_GAMES_LIMIT", 8, minimum=0),
+            max_http_calls_per_run=_env_int("PSN_MAX_HTTP_CALLS_PER_RUN", 35, minimum=10),
+            api_sleep_light=_env_float("PSN_API_SLEEP_LIGHT", 0.5, minimum=0.0),
+            api_sleep_detail=_env_float("PSN_API_SLEEP_DETAIL", 2.0, minimum=0.0),
+            stale_refresh_days=_env_int("PSN_STALE_REFRESH_DAYS", 90, minimum=0),
+            fetch_details=_env_bool("PSN_FETCH_DETAILS", default=True),
             ntfy_url=(os.getenv("NTFY_URL", "").strip().rstrip("/") or None),
             ntfy_token=(os.getenv("NTFY_TOKEN", "").strip() or None),
             ntfy_topic=(os.getenv("NTFY_TOPIC", "infrastructure").strip() or "infrastructure"),
