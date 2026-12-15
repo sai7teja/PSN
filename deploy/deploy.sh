@@ -23,7 +23,7 @@ else
 fi
 
 echo "Running container self-check..."
-docker run --rm --read-only --cap-drop=ALL --security-opt=no-new-privileges:true --memory=192m "${IMAGE_REF}" --check
+docker run --rm --read-only --tmpfs /tmp:rw,noexec,nosuid,size=16m --cap-drop=ALL --security-opt=no-new-privileges:true --memory=192m "${IMAGE_REF}" --check
 
 printf 'PSN_EXPORTER_IMAGE=%s\n' "${IMAGE_REF}" > "${TMP_ENV}"
 chmod 0644 "${TMP_ENV}"
